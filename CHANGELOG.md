@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.3.0] - Checkpoint 3 (Absent & Contradictory Detail Rejection)
+### Rejection Rule & Selection Rationale
+- Near-match queries (`Q14` cyclist in gym, `Q16` bright yellow school bus vs. white bus in `V2`, `Q18` yellow helmet in hallway, `Q20` red bicycle beside pink waiting-room bench) score high globally on matching scene context (`gym`, `parked cars`, `hallway`, `pink bench`).
+- Implemented general three-part rejection in `video_search.py` (`evaluate_rejection`):
+  1. Whole-query threshold (`best_score < min_score`, default `0.23`).
+  2. Compositional clause grounding (`min(clause_scores) < min_clause_score`, default `0.21`) over syntactically split entity/attribute/scene phrases evaluated across all spatial tiles of the top candidate frame.
+  3. Color-contrast check (`min_color_delta < -0.015`) checking whether competing primary colors outscore the requested color modifier on the candidate frame.
+- Rejected queries emit `{"id": ..., "status": "NOT_FOUND"}`; accepted queries preserve the original `FOUND` schema.
+
+### Calibration & Evaluation Separation
+- Added `main.py calibrate` (`calibrate_rejection`) to tune `(min_score, min_clause_score)` on a small user-labeled calibration file while enforcing `tp > 0` (preventing all-reject solutions) and reporting held-out query IDs separately.
+- Added `--no-reject` on `main.py search`, `main.py compare-rejection`, `run_checkpoint3.py`, and `test_checkpoint3_clause_rejection_and_calibration` in `tests/test_video_search.py`.
+
 ## [0.2.0] - Checkpoint 2 (Multi-Scale Spatial Tiling & Comparison)
 ### Root-Cause Inspection (`V1`–`V4`)
 - All four clips are 16:9 CCTV footage (`1920x1080` for `V1`–`V3`, `1920x1072` for `V4`, 30 fps, 60s).

@@ -96,6 +96,90 @@ class TestSpatialTilingFailureFix(unittest.TestCase):
             self.assertIn("Time & Memory Cost", text)
             self.assertTrue(out_md.exists())
 
+    def test_checkpoint3_clause_rejection_and_calibration(self):
+        import json
+        from video_search import (
+            build_color_alternatives,
+            calibrate_rejection,
+            compare_checkpoint3_answers,
+            evaluate_rejection,
+            extract_visual_clauses,
+        )
+
+        clauses = extract_visual_clauses(
+            "Find a bright yellow school bus driving past the parked cars."
+        )
+        self.assertIn("a bright yellow school bus", clauses)
+        self.assertIn("the parked cars", clauses)
+        alts = build_color_alternatives("a bright yellow school bus")
+        self.assertTrue(any("white" in alt for _, alt in alts))
+
+        # Near-match trap: high global score on scene, missing entity clause
+        rej_clause, _ = evaluate_rejection(0.26, [0.29, 0.17], [], min_score=0.23, min_clause_score=0.21)
+        self.assertTrue(rej_clause)
+
+        # Color contradiction trap: white bus beats bright yellow bus
+        rej_color, _ = evaluate_rejection(0.27, [0.25, 0.28], [-0.03], min_color_delta=-0.015)
+        self.assertTrue(rej_color)
+
+        # Genuine match: passes global, clause, and color checks
+        rej_ok, _ = evaluate_rejection(0.29, [0.26, 0.28], [0.02])
+        self.assertFalse(rej_ok)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            d = Path(tmpdir)
+            diag_p = d / "diag.json"
+            lbl_p = d / "labels.json"
+            cfg_p = d / "cfg.json"
+            b_ans = d / "b.json"
+            i_ans = d / "i.json"
+            cmp_md = d / "cmp.md"
+
+            diag_p.write_text(
+                json.dumps(
+                    [
+                        {"id": "Q01", "best_score": 0.30, "clause_scores": [0.28, 0.27], "min_color_delta": None},
+                        {"id": "Q14", "best_score": 0.25, "clause_scores": [0.27, 0.17], "min_color_delta": None},
+                        {"id": "Q15", "best_score": 0.28, "clause_scores": [0.24, 0.26], "min_color_delta": 0.01},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            lbl_p.write_text(
+                json.dumps(
+                    [
+                        {"id": "Q01", "expected_status": "FOUND"},
+                        {"id": "Q14", "expected_status": "NOT_FOUND"},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            cal = calibrate_rejection(diag_p, lbl_p, cfg_p)
+            self.assertEqual(cal["calibration_balanced_accuracy"], 1.0)
+            self.assertEqual(cal["held_out_ids"], ["Q15"])
+            self.assertTrue(cfg_p.exists())
+
+            b_ans.write_text(
+                json.dumps(
+                    [
+                        {"id": "Q01", "status": "FOUND", "video_id": "V1", "time_s": 4.0, "score": 0.30},
+                        {"id": "Q14", "status": "FOUND", "video_id": "V3", "time_s": 8.0, "score": 0.25},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            i_ans.write_text(
+                json.dumps(
+                    [
+                        {"id": "Q01", "status": "FOUND", "video_id": "V1", "time_s": 4.0, "score": 0.30},
+                        {"id": "Q14", "status": "NOT_FOUND"},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            txt = compare_checkpoint3_answers(b_ans, i_ans, cmp_md, calibration_ids=["Q01", "Q14"])
+            self.assertIn("Rejected (`NOT_FOUND`): 1", txt)
+
 
 if __name__ == "__main__":
     unittest.main()

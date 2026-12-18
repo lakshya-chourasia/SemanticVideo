@@ -1,5 +1,5 @@
 """
-CLI entrypoint preserving the Checkpoint 1 / Checkpoint 2 interface:
+CLI entrypoint preserving the Checkpoint 1 / 2 / 3 interface:
     python main.py index --videos videos --out index
     python main.py search --index index --queries queries.json --out answers.json
 """
@@ -10,7 +10,13 @@ import argparse
 import json
 from pathlib import Path
 
-from video_search import compare_evidence_rankings, index_videos, search_index
+from video_search import (
+    calibrate_rejection,
+    compare_checkpoint3_answers,
+    compare_evidence_rankings,
+    index_videos,
+    search_index,
+)
 
 
 def main() -> None:
@@ -44,10 +50,34 @@ def main() -> None:
         default=0.35,
         help="Weight on full-frame global score vs. max spatial tile score",
     )
+    p_search.add_argument(
+        "--no-reject",
+        action="store_true",
+        help="Disable Checkpoint 3 NOT_FOUND rejection (reproduces Checkpoint 2 FOUND-always mode)",
+    )
+    p_search.add_argument("--min-score", type=float, default=None, help="Whole-query min threshold")
+    p_search.add_argument(
+        "--min-clause-score", type=float, default=None, help="Weakest visual clause min threshold"
+    )
+    p_search.add_argument(
+        "--min-color-delta", type=float, default=None, help="Min margin vs competing colors"
+    )
+    p_search.add_argument(
+        "--rejection-config", type=Path, default=None, help="Calibrated rejection thresholds JSON"
+    )
     p_search.add_argument("--device", type=str, default="auto", help="cpu, cuda, or auto")
     p_search.add_argument("--cache-dir", type=str, default="~/.cache/clip", help="Checkpoint cache")
     p_search.add_argument("--contact-sheet", type=Path, default=None, help="Optional contact sheet PNG")
     p_search.add_argument("--ranked-out", type=Path, default=None, help="Optional top-K ranked JSON")
+    p_search.add_argument(
+        "--diagnostics-out", type=Path, default=None, help="Optional clause/color diagnostics JSON"
+    )
+
+    p_cal = subparsers.add_parser("calibrate", help="Calibrate rejection thresholds on labeled subset")
+    p_cal.add_argument("--diagnostics", type=Path, required=True, help="Diagnostics JSON from search")
+    p_cal.add_argument("--labels", type=Path, required=True, help="Small labeled calibration JSON")
+    p_cal.add_argument("--out", type=Path, required=True, help="Output rejection_config.json path")
+    p_cal.add_argument("--min-color-delta", type=float, default=-0.015)
 
     p_cmp = subparsers.add_parser("compare", help="Compare baseline vs improved ranked evidence")
     p_cmp.add_argument("--baseline-ranked", type=Path, required=True)
@@ -55,6 +85,12 @@ def main() -> None:
     p_cmp.add_argument("--baseline-meta", type=Path, default=None)
     p_cmp.add_argument("--improved-meta", type=Path, default=None)
     p_cmp.add_argument("--out", type=Path, required=True)
+
+    p_cmp3 = subparsers.add_parser("compare-rejection", help="Compare pre-rejection vs post-rejection")
+    p_cmp3.add_argument("--baseline-answers", type=Path, required=True)
+    p_cmp3.add_argument("--improved-answers", type=Path, required=True)
+    p_cmp3.add_argument("--calibration-ids", type=str, default="")
+    p_cmp3.add_argument("--out", type=Path, required=True)
 
     args = parser.parse_args()
 
@@ -77,12 +113,26 @@ def main() -> None:
             out_path=args.out,
             top_k=args.top_k,
             global_weight=args.global_weight,
+            reject=not args.no_reject,
+            min_score=args.min_score,
+            min_clause_score=args.min_clause_score,
+            min_color_delta=args.min_color_delta,
+            rejection_config_path=args.rejection_config,
             device_str=args.device,
             download_root=args.cache_dir,
             contact_sheet_path=args.contact_sheet,
             ranked_out_path=args.ranked_out,
+            diagnostics_out_path=args.diagnostics_out,
         )
         print(json.dumps(stats, indent=2))
+    elif args.command == "calibrate":
+        summary = calibrate_rejection(
+            diagnostics_path=args.diagnostics,
+            labels_path=args.labels,
+            out_config_path=args.out,
+            min_color_delta=args.min_color_delta,
+        )
+        print(json.dumps(summary, indent=2))
     elif args.command == "compare":
         report = compare_evidence_rankings(
             baseline_ranked_path=args.baseline_ranked,
@@ -90,6 +140,15 @@ def main() -> None:
             out_md_path=args.out,
             baseline_meta_path=args.baseline_meta,
             improved_meta_path=args.improved_meta,
+        )
+        print(report)
+    elif args.command == "compare-rejection":
+        cal_ids = [s.strip() for s in args.calibration_ids.split(",") if s.strip()]
+        report = compare_checkpoint3_answers(
+            baseline_answers_path=args.baseline_answers,
+            improved_answers_path=args.improved_answers,
+            out_md_path=args.out,
+            calibration_ids=cal_ids,
         )
         print(report)
     else:

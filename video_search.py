@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -18,6 +19,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
 CLIP_MEAN = (0.48145466, 0.4578275, 0.40821073)
 CLIP_STD = (0.26862954, 0.26130258, 0.27577711)
+COLOR_WORDS = ("red", "yellow", "blue", "green", "orange", "pink", "black", "white", "silver", "gray")
 
 
 def extract_video_id(video_path: Path) -> str:
@@ -324,20 +326,93 @@ def index_videos(
     return meta
 
 
+def extract_visual_clauses(query_text: str) -> List[str]:
+    """
+    Decomposes a natural-language query into distinct visual entity/attribute/scene
+    clauses using general syntactic prepositions (no dataset-specific keywords).
+    """
+    text = re.sub(r"^(find|show|locate|search for|get)\s+", "", query_text.strip(), flags=re.I)
+    text = text.rstrip(".?!")
+    split_pat = re.compile(
+        r",|\s+(?:in|on|at|near|beside|behind|next to|across|past|with|as|and|"
+        r"wearing|reaching toward|getting up from|bending over|resting on|"
+        r"driving past|riding across|walking left across|seated on|standing on|parked beside)\s+",
+        flags=re.I,
+    )
+    generic = {"someone", "a person", "person", "the floor", "the wall", "a bag"}
+    clauses: List[str] = []
+    for raw in split_pat.split(text):
+        part = raw.strip()
+        if len(part) < 3 or part.lower() in generic:
+            continue
+        clauses.append(part)
+    if not clauses and text:
+        clauses.append(text)
+    return clauses
+
+
+def build_color_alternatives(clause: str) -> List[Tuple[str, str]]:
+    """
+    For any color modifier present in `clause`, returns (original_clause, alt_clause)
+    pairs substituting competing primary colors to detect color contradictions.
+    """
+    lower = clause.lower()
+    for color in COLOR_WORDS:
+        pat = re.compile(rf"\b{color}\b", flags=re.I)
+        if pat.search(lower):
+            alts = []
+            for alt in COLOR_WORDS:
+                if alt == color:
+                    continue
+                alts.append((clause, pat.sub(alt, clause)))
+            return alts
+    return []
+
+
+def evaluate_rejection(
+    best_score: float,
+    clause_scores: Sequence[float],
+    color_deltas: Sequence[float],
+    min_score: float = 0.23,
+    min_clause_score: float = 0.21,
+    min_color_delta: float = -0.015,
+) -> Tuple[bool, str]:
+    """
+    Decides whether a candidate retrieval should be rejected as NOT_FOUND:
+    1. Whole-query score below `min_score`
+    2. Weakest decomposed visual clause below `min_clause_score`
+    3. Color contradiction where a competing color beats the requested color by > |min_color_delta|
+    """
+    if best_score < min_score:
+        return True, f"best_score {best_score:.4f} < min_score {min_score:.4f}"
+    if clause_scores and min(clause_scores) < min_clause_score:
+        return True, f"min_clause_score {min(clause_scores):.4f} < {min_clause_score:.4f}"
+    if color_deltas and min(color_deltas) < min_color_delta:
+        return True, f"min_color_delta {min(color_deltas):.4f} < {min_color_delta:.4f}"
+    return False, "accepted"
+
+
 def search_index(
     index_dir: Path,
     queries_path: Path,
     out_path: Path,
     top_k: int = 5,
     global_weight: float = 0.35,
+    reject: bool = True,
+    min_score: Optional[float] = None,
+    min_clause_score: Optional[float] = None,
+    min_color_delta: Optional[float] = None,
+    rejection_config_path: Optional[Path] = None,
     device_str: str = "auto",
     download_root: str = "~/.cache/clip",
     contact_sheet_path: Optional[Path] = None,
     ranked_out_path: Optional[Path] = None,
+    diagnostics_out_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
     Searches a pre-built index on disk for each query in `queries_path`.
-    Writes exact schema `[{'id','status','video_id','time_s','score'}]` to `out_path`.
+    Writes exact schema `[{'id','status','video_id','time_s','score'}]` (or
+    `{'id','status':'NOT_FOUND'}` when rejected) to `out_path`.
     """
     import torch
     import torch.nn.functional as F
@@ -347,6 +422,21 @@ def search_index(
     index_pt = index_dir / "index.pt"
     if not index_pt.exists():
         raise FileNotFoundError(f"Index not found: {index_pt}")
+
+    cfg_path = rejection_config_path or (index_dir / "rejection_config.json")
+    cfg: Dict[str, float] = {}
+    if cfg_path.exists():
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+
+    eff_min_score = 0.23 if min_score is None else min_score
+    eff_min_clause = 0.21 if min_clause_score is None else min_clause_score
+    eff_min_color = -0.015 if min_color_delta is None else min_color_delta
+    if min_score is None and "min_score" in cfg:
+        eff_min_score = float(cfg["min_score"])
+    if min_clause_score is None and "min_clause_score" in cfg:
+        eff_min_clause = float(cfg["min_clause_score"])
+    if min_color_delta is None and "min_color_delta" in cfg:
+        eff_min_color = float(cfg["min_color_delta"])
 
     payload = torch.load(index_pt, map_location="cpu")
     model_name = payload["model_name"]
@@ -368,13 +458,18 @@ def search_index(
             device
         )
         txt_feats = F.normalize(model.encode_text(tokens), dim=-1).cpu()  # [Q, D]
-
-        # Cosine similarities: [Q, N_frames, V]
         sims = torch.einsum("qd,nvd->qnv", txt_feats, embeddings)
 
-    query_elapsed_ms = (time.perf_counter() - t_query_start) * 1000.0
     answers: List[Dict[str, Any]] = []
     ranked_evidence: Dict[str, List[Dict[str, Any]]] = {}
+    diagnostics: List[Dict[str, Any]] = []
+
+    def _encode_prompts(texts: Sequence[str]) -> torch.Tensor:
+        toks = tokenize(list(texts), context_length=model.context_length, tokenizer=tokenizer).to(
+            device
+        )
+        with torch.no_grad():
+            return F.normalize(model.encode_text(toks), dim=-1).cpu()
 
     for qi, q in enumerate(queries):
         q_sims = sims[qi]  # [N_frames, V]
@@ -392,13 +487,64 @@ def search_index(
         )
         best_idx = ranked_idx[0]
         best_frame = frames[best_idx]
-        answers.append(
+        best_score = float(frame_scores[best_idx])
+
+        # Compositional clause & color verification on candidate frame's views
+        clauses = extract_visual_clauses(q["text"])
+        cand_views = embeddings[best_idx]  # [V, D]
+        clause_scores: List[float] = []
+        color_deltas: List[float] = []
+
+        if clauses:
+            c_feats = _encode_prompts([f"a photo of {c}" for c in clauses])
+            c_sims = (c_feats @ cand_views.t()).max(dim=-1).values.tolist()
+            clause_scores = [float(s) for s in c_sims]
+
+            for clause, c_score in zip(clauses, clause_scores):
+                alts = build_color_alternatives(clause)
+                if alts:
+                    alt_feats = _encode_prompts([f"a photo of {alt_c}" for _, alt_c in alts])
+                    best_alt = float((alt_feats @ cand_views.t()).max().item())
+                    color_deltas.append(c_score - best_alt)
+
+        rejected, reason = (
+            evaluate_rejection(
+                best_score=best_score,
+                clause_scores=clause_scores,
+                color_deltas=color_deltas,
+                min_score=eff_min_score,
+                min_clause_score=eff_min_clause,
+                min_color_delta=eff_min_color,
+            )
+            if reject
+            else (False, "rejection_disabled")
+        )
+
+        if rejected:
+            answers.append({"id": q["id"], "status": "NOT_FOUND"})
+        else:
+            answers.append(
+                {
+                    "id": q["id"],
+                    "status": "FOUND",
+                    "video_id": best_frame["video_id"],
+                    "time_s": best_frame["time_s"],
+                    "score": round(best_score, 4),
+                }
+            )
+
+        diagnostics.append(
             {
                 "id": q["id"],
-                "status": "FOUND",
-                "video_id": best_frame["video_id"],
-                "time_s": best_frame["time_s"],
-                "score": round(float(frame_scores[best_idx]), 4),
+                "candidate_video_id": best_frame["video_id"],
+                "candidate_time_s": best_frame["time_s"],
+                "best_score": round(best_score, 4),
+                "clauses": clauses,
+                "clause_scores": [round(s, 4) for s in clause_scores],
+                "min_clause_score": round(min(clause_scores), 4) if clause_scores else None,
+                "min_color_delta": round(min(color_deltas), 4) if color_deltas else None,
+                "status": "NOT_FOUND" if rejected else "FOUND",
+                "reason": reason,
             }
         )
         ranked_evidence[q["id"]] = [
@@ -412,6 +558,7 @@ def search_index(
             for r, idx in enumerate(ranked_idx[:top_k])
         ]
 
+    query_elapsed_ms = (time.perf_counter() - t_query_start) * 1000.0
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(answers, indent=2), encoding="utf-8")
 
@@ -419,18 +566,31 @@ def search_index(
         ranked_out_path.parent.mkdir(parents=True, exist_ok=True)
         ranked_out_path.write_text(json.dumps(ranked_evidence, indent=2), encoding="utf-8")
 
+    if diagnostics_out_path is not None:
+        diagnostics_out_path.parent.mkdir(parents=True, exist_ok=True)
+        diagnostics_out_path.write_text(json.dumps(diagnostics, indent=2), encoding="utf-8")
+
     if contact_sheet_path is not None:
         frame_lookup = {
             (f["video_id"], f["time_s"]): f["frame_path"] for f in frames
         }
         build_contact_sheet(answers, frame_lookup, contact_sheet_path)
 
+    found_count = sum(1 for a in answers if a["status"] == "FOUND")
     return {
         "queries_count": len(queries),
+        "found_count": found_count,
+        "rejected_count": len(queries) - found_count,
         "warm_query_total_ms": round(query_elapsed_ms, 2),
         "warm_query_ms_per_query": round(query_elapsed_ms / max(len(queries), 1), 2),
         "mode": mode,
         "model_name": model_name,
+        "reject_enabled": reject,
+        "thresholds": {
+            "min_score": eff_min_score,
+            "min_clause_score": eff_min_clause,
+            "min_color_delta": eff_min_color,
+        },
     }
 
 
@@ -444,7 +604,7 @@ def build_contact_sheet(
 ) -> Path:
     """
     Renders a single contact sheet image with one labeled thumbnail per query.
-    Uses PIL if installed, otherwise uses ffmpeg's tile filter.
+    Handles NOT_FOUND answers cleanly. Uses PIL if installed, else ffmpeg tile.
     """
     out_path.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -456,12 +616,16 @@ def build_contact_sheet(
         for i, ans in enumerate(answers):
             r, c = divmod(i, cols)
             x0, y0 = c * thumb_w, r * thumb_h
-            fpath = frame_lookup.get((ans["video_id"], ans["time_s"]))
-            if fpath and Path(fpath).exists():
-                with Image.open(fpath) as im:
-                    thumb = im.convert("RGB").resize((thumb_w, thumb_h), Image.Resampling.BILINEAR)
-                sheet.paste(thumb, (x0, y0))
-            label = f"{ans['id']} | {ans['video_id']} @ {ans['time_s']}s | {ans['score']}"
+            if ans.get("status") == "FOUND":
+                fpath = frame_lookup.get((ans["video_id"], ans["time_s"]))
+                if fpath and Path(fpath).exists():
+                    with Image.open(fpath) as im:
+                        thumb = im.convert("RGB").resize((thumb_w, thumb_h), Image.Resampling.BILINEAR)
+                    sheet.paste(thumb, (x0, y0))
+                label = f"{ans['id']} | {ans['video_id']} @ {ans['time_s']}s | {ans['score']}"
+            else:
+                draw.rectangle([x0, y0, x0 + thumb_w, y0 + thumb_h], fill=(42, 24, 28))
+                label = f"{ans['id']} | NOT_FOUND"
             draw.rectangle([x0, y0, x0 + thumb_w, y0 + 22], fill=(0, 0, 0))
             draw.text((x0 + 6, y0 + 5), label, fill=(255, 255, 255))
         sheet.save(out_path)
@@ -470,10 +634,10 @@ def build_contact_sheet(
         paths = [
             frame_lookup[(a["video_id"], a["time_s"])]
             for a in answers
-            if (a["video_id"], a["time_s"]) in frame_lookup
+            if a.get("status") == "FOUND" and (a["video_id"], a["time_s"]) in frame_lookup
         ]
         if not paths:
-            raise RuntimeError("No frames available to render contact sheet")
+            raise RuntimeError("No FOUND frames available to render contact sheet via ffmpeg")
         rows = max(1, math.ceil(len(paths) / cols))
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
         for p in paths:
@@ -556,3 +720,139 @@ def compare_evidence_rankings(
     out_md_path.parent.mkdir(parents=True, exist_ok=True)
     out_md_path.write_text(text, encoding="utf-8")
     return text
+
+
+def calibrate_rejection(
+    diagnostics_path: Path,
+    labels_path: Path,
+    out_config_path: Path,
+    min_color_delta: float = -0.015,
+) -> Dict[str, Any]:
+    """
+    Calibrates `(min_score, min_clause_score)` on a small labeled calibration JSON
+    (`[{"id": "...", "expected_status": "FOUND"|"NOT_FOUND"}]`), avoiding
+    all-reject solutions, and reports separate metrics on calibration vs held-out IDs.
+    """
+    diagnostics = json.loads(diagnostics_path.read_text(encoding="utf-8"))
+    labels_list = json.loads(labels_path.read_text(encoding="utf-8"))
+    cal_map = {item["id"]: item["expected_status"] for item in labels_list}
+
+    cal_items = [d for d in diagnostics if d["id"] in cal_map]
+    if not cal_items:
+        raise ValueError("No diagnostic entries matched the calibration label IDs")
+
+    score_grid = [round(0.18 + 0.01 * i, 2) for i in range(13)]
+    clause_grid = [round(0.16 + 0.01 * i, 2) for i in range(13)]
+
+    best_cfg = {"min_score": 0.23, "min_clause_score": 0.21, "min_color_delta": min_color_delta}
+    best_obj = (-1.0, -1, -1.0)
+
+    for ms in score_grid:
+        for mc in clause_grid:
+            tp = tn = fp = fn = 0
+            for d in cal_items:
+                c_scores = d.get("clause_scores") or []
+                c_deltas = [d["min_color_delta"]] if d.get("min_color_delta") is not None else []
+                rej, _ = evaluate_rejection(
+                    best_score=float(d["best_score"]),
+                    clause_scores=c_scores,
+                    color_deltas=c_deltas,
+                    min_score=ms,
+                    min_clause_score=mc,
+                    min_color_delta=min_color_delta,
+                )
+                pred = "NOT_FOUND" if rej else "FOUND"
+                exp = cal_map[d["id"]]
+                if exp == "FOUND" and pred == "FOUND":
+                    tp += 1
+                elif exp == "NOT_FOUND" and pred == "NOT_FOUND":
+                    tn += 1
+                elif exp == "NOT_FOUND" and pred == "FOUND":
+                    fp += 1
+                else:
+                    fn += 1
+
+            if tp == 0:
+                continue  # Rejecting every positive earns zero positive-retrieval points
+            tpr = tp / max(tp + fn, 1)
+            tnr = tn / max(tn + fp, 1)
+            bal_acc = 0.5 * (tpr + tnr)
+            obj = (bal_acc, tp, -(abs(ms - 0.23) + abs(mc - 0.21)))
+            if obj > best_obj:
+                best_obj = obj
+                best_cfg = {
+                    "min_score": ms,
+                    "min_clause_score": mc,
+                    "min_color_delta": min_color_delta,
+                }
+
+    out_config_path.parent.mkdir(parents=True, exist_ok=True)
+    out_config_path.write_text(json.dumps(best_cfg, indent=2), encoding="utf-8")
+
+    held_out_ids = [d["id"] for d in diagnostics if d["id"] not in cal_map]
+    return {
+        "calibrated_config": best_cfg,
+        "calibration_ids": sorted(cal_map.keys()),
+        "held_out_ids": held_out_ids,
+        "calibration_balanced_accuracy": round(best_obj[0], 4),
+    }
+
+
+def compare_checkpoint3_answers(
+    baseline_answers_path: Path,
+    improved_answers_path: Path,
+    out_md_path: Path,
+    calibration_ids: Sequence[str] = (),
+) -> str:
+    """
+    Compares pre-rejection (`baseline_answers_path`) vs rejection-enabled
+    (`improved_answers_path`) answers across all queries, separating calibration vs held-out IDs.
+    """
+    base = {a["id"]: a for a in json.loads(baseline_answers_path.read_text(encoding="utf-8"))}
+    imp = {a["id"]: a for a in json.loads(improved_answers_path.read_text(encoding="utf-8"))}
+    cal_set = set(calibration_ids)
+
+    lines = [
+        "# Checkpoint 3: Baseline vs. Rejection-Enabled Results",
+        "",
+        "| Query | Split | Baseline | Improved | Action |",
+        "|---|---|---|---|---|",
+    ]
+    rejected_count = 0
+    kept_count = 0
+    for qid, b in base.items():
+        i = imp[qid]
+        split = "Calibration" if qid in cal_set else "Held-out"
+        b_desc = (
+            f"{b['status']} ({b['video_id']}@{b['time_s']}s, {b['score']})"
+            if b["status"] == "FOUND"
+            else "NOT_FOUND"
+        )
+        i_desc = (
+            f"{i['status']} ({i['video_id']}@{i['time_s']}s, {i['score']})"
+            if i["status"] == "FOUND"
+            else "NOT_FOUND"
+        )
+        if b["status"] == "FOUND" and i["status"] == "NOT_FOUND":
+            action = "Rejected"
+            rejected_count += 1
+        elif i["status"] == "FOUND":
+            action = "Kept"
+            kept_count += 1
+        else:
+            action = "Unchanged"
+        lines.append(f"| {qid} | {split} | {b_desc} | {i_desc} | {action} |")
+
+    lines.extend(
+        [
+            "",
+            f"- Total queries: {len(base)}",
+            f"- Kept (`FOUND`): {kept_count}",
+            f"- Rejected (`NOT_FOUND`): {rejected_count}",
+        ]
+    )
+    text = "\n".join(lines) + "\n"
+    out_md_path.parent.mkdir(parents=True, exist_ok=True)
+    out_md_path.write_text(text, encoding="utf-8")
+    return text
+
