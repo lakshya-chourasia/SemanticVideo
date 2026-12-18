@@ -1,0 +1,6 @@
+{
+  "name": "CLIP Explorer — Contrastive Language-Image Pre-training",
+  "description": "Interactive visual guide and mathematical sandbox exploring OpenAI CLIP (Radford et al., 2021): contrastive pre-training, zero-shot prompting, scaling laws, and distribution shift robustness.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
