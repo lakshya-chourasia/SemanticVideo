@@ -423,3 +423,61 @@ def build_clip(name: str = "ViT-B/32") -> CLIP:
     if name not in MODEL_CONFIGS:
         raise ValueError(f"Unknown model {name}. Available: {list(MODEL_CONFIGS.keys())}")
     return CLIP(**MODEL_CONFIGS[name])
+
+
+class CLIPTextEncoder(nn.Module):
+    """
+    Lightweight text-only CLIP encoder sharing identical text parameter names with `CLIP`
+    so repeated search avoids instantiating and loading the vision backbone.
+    """
+
+    def __init__(
+        self,
+        embed_dim: int,
+        context_length: int,
+        vocab_size: int,
+        transformer_width: int,
+        transformer_heads: int,
+        transformer_layers: int,
+    ):
+        super().__init__()
+        self.context_length = context_length
+        self.vocab_size = vocab_size
+        mask = torch.empty(context_length, context_length)
+        mask.fill_(float("-inf"))
+        mask.triu_(1)
+        self.transformer = Transformer(
+            width=transformer_width,
+            layers=transformer_layers,
+            heads=transformer_heads,
+            attn_mask=mask,
+        )
+        self.token_embedding = nn.Embedding(vocab_size, transformer_width)
+        self.positional_embedding = nn.Parameter(torch.empty(context_length, transformer_width))
+        self.ln_final = nn.LayerNorm(transformer_width)
+        self.text_projection = nn.Parameter(torch.empty(transformer_width, embed_dim))
+
+    def encode_text(self, text: torch.Tensor) -> torch.Tensor:
+        x = self.token_embedding(text)
+        x = x + self.positional_embedding
+        x = x.permute(1, 0, 2)
+        x = self.transformer(x)
+        x = x.permute(1, 0, 2)
+        x = self.ln_final(x)
+        x = x[torch.arange(x.shape[0]), text.argmax(dim=-1)] @ self.text_projection
+        return x
+
+
+def build_clip_text_encoder(name: str = "ViT-B/32") -> CLIPTextEncoder:
+    if name not in MODEL_CONFIGS:
+        raise ValueError(f"Unknown model {name}. Available: {list(MODEL_CONFIGS.keys())}")
+    cfg = MODEL_CONFIGS[name]
+    return CLIPTextEncoder(
+        embed_dim=cfg["embed_dim"],
+        context_length=cfg["context_length"],
+        vocab_size=cfg["vocab_size"],
+        transformer_width=cfg["transformer_width"],
+        transformer_heads=cfg["transformer_heads"],
+        transformer_layers=cfg["transformer_layers"],
+    )
+

@@ -15,3 +15,9 @@
 - **Check Run:** Inspected `queries_checkpoint3.json` (`Q14`–`Q20`) against `V1`–`V4` and executed `python3 -m unittest -v tests.test_video_search` (5/5 tests passing, covering clause splitting, color-contradiction margin, threshold calibration without all-reject collapse, and held-out split reporting).
 - **Decision:** A single whole-query similarity threshold accepts near-match traps (`Q14` gym without cyclist, `Q16` white bus instead of bright yellow school bus, `Q18` hallway without yellow helmet, `Q20` pink waiting-room bench without red bicycle). Added three-part verification (`min_score`, weakest decomposed clause `min_clause_score`, and competing-color margin `min_color_delta`), `main.py search --no-reject`, `main.py calibrate`, `main.py compare-rejection`, and `run_checkpoint3.py`.
 
+## Checkpoint 4 Event-Ordering & Repeated-Search Optimization
+- **Instruction:** Support all 24 public queries (`Q01`–`Q24`) including temporal event-order requests (`Q22`, `Q23`, `Q24`), remove a repeated-search bottleneck while keeping the exact CLI and resolution policy, and benchmark cold start plus warm median and p95 latency across >=3 passes after warm-up (`docs/CHECKPOINT4.md`).
+- **Check Run:** Verified `parse_temporal_order` and `score_temporal_order` on `before`/`after`/`absent` timelines, `compute_latency_stats` percentile math, and `ffmpeg` sampling via `python3 -m unittest -v tests.test_video_search` (6/6 passed).
+- **Decision:** Rejected cross-query text-embedding caching so warm query timings honestly include text feature extraction and verification; instead added `CLIPTextEncoder` (`clip/hub.py` text-only weight caching) plus intra-query prompt batching (`--search-mode batched` vs `--search-mode sequential`), within-video causal/future temporal ordering, `main.py benchmark`, and `run_checkpoint4.py`.
+
+

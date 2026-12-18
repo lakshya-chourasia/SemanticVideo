@@ -14,10 +14,11 @@ from .hub import (
     download_pretrained_weights,
     load_checkpoint,
     load_pretrained_clip,
+    load_pretrained_text_encoder,
     save_checkpoint,
 )
 from .loss import SymmetricContrastiveLoss
-from .model import CLIP, MODEL_CONFIGS, build_clip
+from .model import CLIP, CLIPTextEncoder, MODEL_CONFIGS, build_clip, build_clip_text_encoder
 from .prompts import (
     DATASET_SUITE_27,
     DOMAIN_TEMPLATES,
@@ -35,8 +36,10 @@ from .zero_shot import build_zeroshot_classifier, predict_zeroshot
 
 __all__ = [
     "CLIP",
+    "CLIPTextEncoder",
     "MODEL_CONFIGS",
     "build_clip",
+    "build_clip_text_encoder",
     "SymmetricContrastiveLoss",
     "SimpleTokenizer",
     "load_bpe_merges",
@@ -60,5 +63,6 @@ __all__ = [
     "save_checkpoint",
     "load_checkpoint",
     "load_pretrained_clip",
+    "load_pretrained_text_encoder",
     "download_pretrained_weights",
 ]

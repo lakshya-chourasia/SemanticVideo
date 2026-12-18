@@ -7,7 +7,7 @@ from typing import Dict, List, Optional, Tuple
 import urllib.request
 import torch
 
-from .model import CLIP, MODEL_CONFIGS, build_clip
+from .model import CLIP, CLIPTextEncoder, MODEL_CONFIGS, build_clip, build_clip_text_encoder
 
 
 # Standard public checkpoint URLs corresponding to Section 2.4 models
@@ -90,4 +90,42 @@ def load_pretrained_clip(
     model.load_state_dict(filtered_state, strict=True)
     model = model.to(device).eval()
     return model, ckpt_path
+
+
+def load_pretrained_text_encoder(
+    model_name: str = "ViT-B/32",
+    download_root: str = "~/.cache/clip",
+    device: torch.device = torch.device("cpu"),
+) -> Tuple[CLIPTextEncoder, Path]:
+    """
+    Loads only the CLIP text-encoder parameters for repeated search without
+    instantiating or copying vision-tower weights into device memory.
+    Caches a compact text-only state dict alongside the full checkpoint.
+    """
+    ckpt_path = download_pretrained_weights(model_name, download_root=download_root)
+    text_cache_path = ckpt_path.with_name(f"{ckpt_path.stem}_text_only.pt")
+    model = build_clip_text_encoder(model_name)
+    target_keys = set(model.state_dict().keys())
+
+    if text_cache_path.exists():
+        filtered_state = torch.load(str(text_cache_path), map_location="cpu")
+    else:
+        try:
+            jit_model = torch.jit.load(str(ckpt_path), map_location="cpu")
+            raw_state = jit_model.state_dict()
+        except RuntimeError:
+            payload = torch.load(str(ckpt_path), map_location="cpu")
+            raw_state = payload.get("model_state_dict", payload)
+
+        filtered_state = {
+            k: v.float() if v.is_floating_point() else v
+            for k, v in raw_state.items()
+            if k in target_keys
+        }
+        torch.save(filtered_state, str(text_cache_path))
+
+    model.load_state_dict(filtered_state, strict=True)
+    model = model.to(device).eval()
+    return model, text_cache_path
+
 

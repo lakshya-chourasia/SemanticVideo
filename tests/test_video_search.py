@@ -180,6 +180,56 @@ class TestSpatialTilingFailureFix(unittest.TestCase):
             txt = compare_checkpoint3_answers(b_ans, i_ans, cmp_md, calibration_ids=["Q01", "Q14"])
             self.assertIn("Rejected (`NOT_FOUND`): 1", txt)
 
+    def test_checkpoint4_temporal_order_and_latency_stats(self):
+        from video_search import compute_latency_stats, parse_temporal_order, score_temporal_order
+
+        # Before relation: bus crossing before cyclist appears
+        p_before = parse_temporal_order(
+            "Show the bus crossing in front of the orange lift, before the cyclist appears."
+        )
+        self.assertIsNotNone(p_before)
+        self.assertEqual(p_before["relation"], "before")
+        self.assertFalse(p_before["absent_at_target"])
+
+        # After-absent relation: pedestrian after bus and bicycle are gone
+        p_gone = parse_temporal_order(
+            "Show a pedestrian walking left across the foreground after the bus and bicycle are gone."
+        )
+        self.assertIsNotNone(p_gone)
+        self.assertEqual(p_gone["relation"], "after")
+        self.assertTrue(p_gone["absent_at_target"])
+
+        # Synthetic 4-frame timeline in V2:
+        # t=15: bus present (0.9 tgt, 0.05 ctx); t=30: cyclist appears (0.2 tgt, 0.9 ctx);
+        # t=45: bus/distractor after cyclist (0.92 tgt, 0.1 ctx) -> must NOT beat t=15 for "before"!
+        frames = [
+            {"video_id": "V2", "time_s": 0.0},
+            {"video_id": "V2", "time_s": 15.0},
+            {"video_id": "V2", "time_s": 30.0},
+            {"video_id": "V2", "time_s": 45.0},
+        ]
+        before_scores = score_temporal_order(
+            frames,
+            target_scores=[0.10, 0.90, 0.20, 0.92],
+            context_scores=[0.05, 0.05, 0.95, 0.05],
+            relation="before",
+        )
+        self.assertGreater(before_scores[1], before_scores[3])
+
+        # For "after": frame after context peak (t=45) must beat earlier frame (t=15)
+        after_scores = score_temporal_order(
+            frames,
+            target_scores=[0.10, 0.92, 0.20, 0.90],
+            context_scores=[0.05, 0.05, 0.95, 0.05],
+            relation="after",
+            absent_at_target=True,
+        )
+        self.assertGreater(after_scores[3], after_scores[1])
+
+        stats = compute_latency_stats([10.0, 20.0, 30.0, 40.0, 100.0])
+        self.assertEqual(stats["median_ms"], 30.0)
+        self.assertEqual(stats["p95_ms"], 100.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0] - Checkpoint 4 (Event-Order Retrieval & Repeated-Search Optimization)
+### Added
+- **Cross-Frame Event Ordering (`video_search.py`):** `parse_temporal_order` and within-video causal/future scorer `score_temporal_order` handling `"before"`, `"after"`, and `"after ... gone"` ordering constraints (`Q05`, `Q22`, `Q23`, `Q24`) without hardcoding query IDs or annotations.
+- **Repeated-Search Optimization:** Added `CLIPTextEncoder` (`clip/model.py`, `clip/hub.py` `<model>_text_only.pt` state cache) to skip loading the vision tower at search time, and `--search-mode batched` packing all query + temporal + clause + color-alternative prompts into one `encode_text` forward pass per query (`--search-mode sequential` preserves the baseline on the same device, query list, and resolution policy).
+- **Benchmarking & Reporting:** Added `main.py benchmark`, `run_checkpoint4.py`, `CHECKPOINT4_REPORT.md`, CUDA synchronization before timer reads, 1 warm-up pass + 3 timed individual-query passes (`warm_median_ms`, `warm_p95_ms`, `cold_start_ms`), and explicit caching disclosure.
+- **Queries & Tests:** Updated `queries.json` to all 24 public queries (`Q01`–`Q24`), saved `queries_checkpoint4.json`, and added `test_checkpoint4_temporal_order_and_latency_stats`.
+
 ## [0.3.0] - Checkpoint 3 (Absent & Contradictory Detail Rejection)
 ### Rejection Rule & Selection Rationale
 - Near-match queries (`Q14` cyclist in gym, `Q16` bright yellow school bus vs. white bus in `V2`, `Q18` yellow helmet in hallway, `Q20` red bicycle beside pink waiting-room bench) score high globally on matching scene context (`gym`, `parked cars`, `hallway`, `pink bench`).

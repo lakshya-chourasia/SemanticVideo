@@ -392,6 +392,328 @@ def evaluate_rejection(
     return False, "accepted"
 
 
+def _clean_temporal_context(text: str) -> Tuple[str, bool]:
+    cleaned = re.sub(r"^(?:once|when)\s+", "", text.strip().rstrip(".?!"), flags=re.I)
+    absent = bool(
+        re.search(r"\b(?:are gone|is gone|have left|has left|no longer|disappears?)\b", cleaned, flags=re.I)
+    )
+    cleaned = re.sub(
+        r"\s+(?:are gone|is gone|have left|has left|appears?|has arrived(?:\s+there)?|arrives?(?:\s+there)?)\s*$",
+        "",
+        cleaned,
+        flags=re.I,
+    ).strip(" ,.")
+    return cleaned, absent
+
+
+def parse_temporal_order(query_text: str) -> Optional[Dict[str, Any]]:
+    """
+    Detects general before/after event-order clauses in natural-language queries
+    without hardcoding query IDs or clip names.
+    """
+    text = query_text.strip().rstrip(".?!")
+    lead_after = re.match(
+        r"^after\s+(.+?),\s*(?:show|find|locate)?\s*(.+)$",
+        text,
+        flags=re.I,
+    )
+    if lead_after:
+        ctx_raw, tgt_raw = lead_after.group(1), lead_after.group(2)
+        ctx, absent = _clean_temporal_context(ctx_raw)
+        tgt = re.sub(r"^(?:show|find|locate)\s+", "", tgt_raw.strip(), flags=re.I)
+        return {"relation": "after", "target": tgt, "context": ctx, "absent_at_target": absent}
+
+    mid_rel = re.match(
+        r"^(?:show|find|locate)?\s*(.+?)(?:,)?\s+\b(before|after)\b\s+(.+)$",
+        text,
+        flags=re.I,
+    )
+    if mid_rel:
+        tgt_raw, rel, ctx_raw = mid_rel.group(1), mid_rel.group(2).lower(), mid_rel.group(3)
+        ctx, absent = _clean_temporal_context(ctx_raw)
+        tgt = re.sub(r"^(?:show|find|locate)\s+", "", tgt_raw.strip(), flags=re.I)
+        return {"relation": rel, "target": tgt, "context": ctx, "absent_at_target": absent}
+
+    return None
+
+
+def score_temporal_order(
+    frames: Sequence[Dict[str, Any]],
+    target_scores: Sequence[float],
+    context_scores: Sequence[float],
+    relation: str,
+    absent_at_target: bool = False,
+    context_weight: float = 0.35,
+) -> List[float]:
+    """
+    Adjusts per-frame target scores using strictly within-video causal/future
+    evidence from `context_scores` according to `relation` ('after' or 'before').
+    """
+    if not (len(frames) == len(target_scores) == len(context_scores)):
+        raise ValueError("Mismatched frame and score lengths")
+    if relation not in ("after", "before"):
+        raise ValueError(f"Unsupported temporal relation: {relation}")
+
+    out = [0.0] * len(frames)
+    by_video: Dict[str, List[int]] = {}
+    for idx, f in enumerate(frames):
+        by_video.setdefault(f["video_id"], []).append(idx)
+
+    for indices in by_video.values():
+        indices.sort(key=lambda idx: float(frames[idx]["time_s"]))
+        n = len(indices)
+        if relation == "after":
+            running_peak = float("-inf")
+            for pos, idx in enumerate(indices):
+                t_s = float(target_scores[idx])
+                c_s = float(context_scores[idx])
+                if pos == 0:
+                    out[idx] = t_s - 0.50
+                else:
+                    if absent_at_target:
+                        out[idx] = t_s + context_weight * running_peak - 0.50 * c_s
+                    else:
+                        out[idx] = t_s + context_weight * running_peak
+                if c_s > running_peak:
+                    running_peak = c_s
+        else:  # relation == "before"
+            future_peaks = [0.0] * n
+            running_future = float("-inf")
+            for pos in range(n - 1, -1, -1):
+                idx = indices[pos]
+                future_peaks[pos] = running_future if pos < n - 1 else float("-inf")
+                c_s = float(context_scores[idx])
+                if c_s > running_future:
+                    running_future = c_s
+            for pos, idx in enumerate(indices):
+                t_s = float(target_scores[idx])
+                c_s = float(context_scores[idx])
+                if pos == n - 1:
+                    out[idx] = t_s - 0.50
+                else:
+                    out[idx] = t_s + context_weight * future_peaks[pos] - 0.25 * c_s
+    return out
+
+
+def compute_latency_stats(latencies_ms: Sequence[float]) -> Dict[str, float]:
+    """Computes min, median, p95, mean, and max in milliseconds."""
+    if not latencies_ms:
+        raise ValueError("latencies_ms cannot be empty")
+    ordered = sorted(float(x) for x in latencies_ms)
+    n = len(ordered)
+    mid = n // 2
+    median = ordered[mid] if n % 2 == 1 else 0.5 * (ordered[mid - 1] + ordered[mid])
+    p95_idx = min(n - 1, max(0, int(math.ceil(0.95 * n)) - 1))
+    return {
+        "count": float(n),
+        "min_ms": round(ordered[0], 3),
+        "median_ms": round(median, 3),
+        "p95_ms": round(ordered[p95_idx], 3),
+        "mean_ms": round(sum(ordered) / n, 3),
+        "max_ms": round(ordered[-1], 3),
+    }
+
+
+def _sync_if_cuda(device: Any) -> None:
+    import torch
+
+    if getattr(device, "type", None) == "cuda" and torch.cuda.is_available():
+        torch.cuda.synchronize(device)
+
+
+def _score_views_tensor(
+    sims_for_prompt: Any,
+    mode: str,
+    global_weight: float,
+) -> List[float]:
+    if mode == "baseline" or sims_for_prompt.shape[1] == 1:
+        return sims_for_prompt[:, 0].tolist()
+    global_s = sims_for_prompt[:, 0].tolist()
+    tile_s = sims_for_prompt[:, 1:].tolist()
+    return score_frame_views(global_s, tile_s, global_weight=global_weight)
+
+
+def _execute_single_query(
+    q: Dict[str, Any],
+    model: Any,
+    tokenizer: Any,
+    embeddings: Any,
+    frames: Sequence[Dict[str, Any]],
+    mode: str,
+    device: Any,
+    global_weight: float,
+    reject: bool,
+    eff_min_score: float,
+    eff_min_clause: float,
+    eff_min_color: float,
+    search_mode: str,
+    top_k: int,
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]], Dict[str, Any]]:
+    import torch
+    import torch.nn.functional as F
+
+    from clip import tokenize
+
+    def _encode_batch(texts: Sequence[str]) -> torch.Tensor:
+        toks = tokenize(list(texts), context_length=model.context_length, tokenizer=tokenizer).to(
+            device
+        )
+        with torch.no_grad():
+            return F.normalize(model.encode_text(toks), dim=-1).cpu()
+
+    temporal = parse_temporal_order(q["text"])
+    clause_source = temporal["target"] if temporal else q["text"]
+    clauses = extract_visual_clauses(clause_source)
+    alt_groups = [build_color_alternatives(c) for c in clauses]
+
+    if search_mode == "batched":
+        prompts: List[str] = [f"a photo of {q['text']}"]
+        idx_target = 0
+        idx_context = None
+        if temporal is not None:
+            idx_target = len(prompts)
+            prompts.append(f"a photo of {temporal['target']}")
+            idx_context = len(prompts)
+            prompts.append(f"a photo of {temporal['context']}")
+        clause_start = len(prompts)
+        prompts.extend(f"a photo of {c}" for c in clauses)
+        alt_ranges: List[Optional[Tuple[int, int]]] = []
+        for alts in alt_groups:
+            if alts:
+                s = len(prompts)
+                prompts.extend(f"a photo of {alt_c}" for _, alt_c in alts)
+                alt_ranges.append((s, len(prompts)))
+            else:
+                alt_ranges.append(None)
+
+        all_feats = _encode_batch(prompts)
+        all_sims = torch.einsum("pd,nvd->pnv", all_feats, embeddings)
+
+        full_scores = _score_views_tensor(all_sims[0], mode, global_weight)
+        if temporal is not None and idx_context is not None:
+            tgt_scores = _score_views_tensor(all_sims[idx_target], mode, global_weight)
+            ctx_scores = _score_views_tensor(all_sims[idx_context], mode, global_weight)
+            frame_scores = score_temporal_order(
+                frames,
+                tgt_scores,
+                ctx_scores,
+                relation=temporal["relation"],
+                absent_at_target=temporal["absent_at_target"],
+            )
+            raw_rank_scores = tgt_scores
+        else:
+            frame_scores = full_scores
+            raw_rank_scores = full_scores
+
+        ranked_idx = sorted(range(len(frame_scores)), key=lambda i: frame_scores[i], reverse=True)
+        best_idx = ranked_idx[0]
+        best_score = float(raw_rank_scores[best_idx])
+
+        clause_scores = (
+            [float(all_sims[clause_start + ci, best_idx].max().item()) for ci in range(len(clauses))]
+            if clauses
+            else []
+        )
+        color_deltas: List[float] = []
+        for ci, ar in enumerate(alt_ranges):
+            if ar is not None:
+                best_alt = float(all_sims[ar[0] : ar[1], best_idx].max().item())
+                color_deltas.append(clause_scores[ci] - best_alt)
+    else:
+        full_feat = _encode_batch([f"a photo of {q['text']}"])
+        full_sims = torch.einsum("pd,nvd->pnv", full_feat, embeddings)
+        full_scores = _score_views_tensor(full_sims[0], mode, global_weight)
+
+        if temporal is not None:
+            tgt_feat = _encode_batch([f"a photo of {temporal['target']}"])
+            ctx_feat = _encode_batch([f"a photo of {temporal['context']}"])
+            tgt_scores = _score_views_tensor(
+                torch.einsum("pd,nvd->pnv", tgt_feat, embeddings)[0], mode, global_weight
+            )
+            ctx_scores = _score_views_tensor(
+                torch.einsum("pd,nvd->pnv", ctx_feat, embeddings)[0], mode, global_weight
+            )
+            frame_scores = score_temporal_order(
+                frames,
+                tgt_scores,
+                ctx_scores,
+                relation=temporal["relation"],
+                absent_at_target=temporal["absent_at_target"],
+            )
+            raw_rank_scores = tgt_scores
+        else:
+            frame_scores = full_scores
+            raw_rank_scores = full_scores
+
+        ranked_idx = sorted(range(len(frame_scores)), key=lambda i: frame_scores[i], reverse=True)
+        best_idx = ranked_idx[0]
+        best_score = float(raw_rank_scores[best_idx])
+
+        cand_views = embeddings[best_idx]
+        clause_scores = []
+        color_deltas = []
+        for ci, clause in enumerate(clauses):
+            c_feat = _encode_batch([f"a photo of {clause}"])
+            c_score = float((c_feat @ cand_views.t()).max().item())
+            clause_scores.append(c_score)
+            alts = alt_groups[ci]
+            if alts:
+                alt_feats = _encode_batch([f"a photo of {alt_c}" for _, alt_c in alts])
+                best_alt = float((alt_feats @ cand_views.t()).max().item())
+                color_deltas.append(c_score - best_alt)
+
+    best_frame = frames[best_idx]
+    rejected, reason = (
+        evaluate_rejection(
+            best_score=best_score,
+            clause_scores=clause_scores,
+            color_deltas=color_deltas,
+            min_score=eff_min_score,
+            min_clause_score=eff_min_clause,
+            min_color_delta=eff_min_color,
+        )
+        if reject
+        else (False, "rejection_disabled")
+    )
+
+    if rejected:
+        answer: Dict[str, Any] = {"id": q["id"], "status": "NOT_FOUND"}
+    else:
+        answer = {
+            "id": q["id"],
+            "status": "FOUND",
+            "video_id": best_frame["video_id"],
+            "time_s": best_frame["time_s"],
+            "score": round(float(frame_scores[best_idx]), 4),
+        }
+
+    ranked = [
+        {
+            "rank": r + 1,
+            "video_id": frames[idx]["video_id"],
+            "time_s": frames[idx]["time_s"],
+            "score": round(float(frame_scores[idx]), 4),
+            "frame_path": frames[idx]["frame_path"],
+        }
+        for r, idx in enumerate(ranked_idx[:top_k])
+    ]
+    diag = {
+        "id": q["id"],
+        "candidate_video_id": best_frame["video_id"],
+        "candidate_time_s": best_frame["time_s"],
+        "best_score": round(best_score, 4),
+        "ranked_score": round(float(frame_scores[best_idx]), 4),
+        "temporal_relation": temporal["relation"] if temporal else None,
+        "clauses": clauses,
+        "clause_scores": [round(s, 4) for s in clause_scores],
+        "min_clause_score": round(min(clause_scores), 4) if clause_scores else None,
+        "min_color_delta": round(min(color_deltas), 4) if color_deltas else None,
+        "status": "NOT_FOUND" if rejected else "FOUND",
+        "reason": reason,
+    }
+    return answer, ranked, diag
+
+
 def search_index(
     index_dir: Path,
     queries_path: Path,
@@ -403,6 +725,7 @@ def search_index(
     min_clause_score: Optional[float] = None,
     min_color_delta: Optional[float] = None,
     rejection_config_path: Optional[Path] = None,
+    search_mode: str = "batched",
     device_str: str = "auto",
     download_root: str = "~/.cache/clip",
     contact_sheet_path: Optional[Path] = None,
@@ -411,13 +734,15 @@ def search_index(
 ) -> Dict[str, Any]:
     """
     Searches a pre-built index on disk for each query in `queries_path`.
-    Writes exact schema `[{'id','status','video_id','time_s','score'}]` (or
-    `{'id','status':'NOT_FOUND'}` when rejected) to `out_path`.
+    `search_mode='batched'` loads the text-only encoder and packs all prompts per
+    query into a single forward pass; `search_mode='sequential'` runs separate passes.
     """
     import torch
-    import torch.nn.functional as F
 
-    from clip import load_pretrained_clip, tokenize
+    from clip import load_pretrained_clip, load_pretrained_text_encoder
+
+    if search_mode not in ("batched", "sequential"):
+        raise ValueError(f"Unsupported search_mode '{search_mode}'. Use 'batched' or 'sequential'.")
 
     index_pt = index_dir / "index.pt"
     if not index_pt.exists():
@@ -438,6 +763,10 @@ def search_index(
     if min_color_delta is None and "min_color_delta" in cfg:
         eff_min_color = float(cfg["min_color_delta"])
 
+    device = _resolve_device(device_str)
+    _sync_if_cuda(device)
+    t_cold_start = time.perf_counter()
+
     payload = torch.load(index_pt, map_location="cpu")
     model_name = payload["model_name"]
     mode = payload["mode"]
@@ -445,120 +774,50 @@ def search_index(
     frames = payload["frames"]
 
     queries = json.loads(queries_path.read_text(encoding="utf-8"))
-    device = _resolve_device(device_str)
-    model, _ = load_pretrained_clip(
-        model_name=model_name, download_root=download_root, device=device
-    )
-    tokenizer = _load_tokenizer()
-
-    prompts = [f"a photo of {q['text']}" for q in queries]
-    t_query_start = time.perf_counter()
-    with torch.no_grad():
-        tokens = tokenize(prompts, context_length=model.context_length, tokenizer=tokenizer).to(
-            device
+    if search_mode == "batched":
+        model, _ = load_pretrained_text_encoder(
+            model_name=model_name, download_root=download_root, device=device
         )
-        txt_feats = F.normalize(model.encode_text(tokens), dim=-1).cpu()  # [Q, D]
-        sims = torch.einsum("qd,nvd->qnv", txt_feats, embeddings)
+    else:
+        model, _ = load_pretrained_clip(
+            model_name=model_name, download_root=download_root, device=device
+        )
+    tokenizer = _load_tokenizer()
 
     answers: List[Dict[str, Any]] = []
     ranked_evidence: Dict[str, List[Dict[str, Any]]] = {}
     diagnostics: List[Dict[str, Any]] = []
-
-    def _encode_prompts(texts: Sequence[str]) -> torch.Tensor:
-        toks = tokenize(list(texts), context_length=model.context_length, tokenizer=tokenizer).to(
-            device
-        )
-        with torch.no_grad():
-            return F.normalize(model.encode_text(toks), dim=-1).cpu()
+    per_query_ms: List[float] = []
+    cold_first_query_ms = 0.0
 
     for qi, q in enumerate(queries):
-        q_sims = sims[qi]  # [N_frames, V]
-        if mode == "baseline" or q_sims.shape[1] == 1:
-            frame_scores = q_sims[:, 0].tolist()
-        else:
-            global_s = q_sims[:, 0].tolist()
-            tile_s = q_sims[:, 1:].tolist()
-            frame_scores = score_frame_views(global_s, tile_s, global_weight=global_weight)
-
-        ranked_idx = sorted(
-            range(len(frame_scores)),
-            key=lambda idx: frame_scores[idx],
-            reverse=True,
+        _sync_if_cuda(device)
+        t_q0 = time.perf_counter()
+        ans, ranked, diag = _execute_single_query(
+            q=q,
+            model=model,
+            tokenizer=tokenizer,
+            embeddings=embeddings,
+            frames=frames,
+            mode=mode,
+            device=device,
+            global_weight=global_weight,
+            reject=reject,
+            eff_min_score=eff_min_score,
+            eff_min_clause=eff_min_clause,
+            eff_min_color=eff_min_color,
+            search_mode=search_mode,
+            top_k=top_k,
         )
-        best_idx = ranked_idx[0]
-        best_frame = frames[best_idx]
-        best_score = float(frame_scores[best_idx])
+        _sync_if_cuda(device)
+        elapsed_ms = (time.perf_counter() - t_q0) * 1000.0
+        if qi == 0:
+            cold_first_query_ms = (time.perf_counter() - t_cold_start) * 1000.0
+        per_query_ms.append(elapsed_ms)
+        answers.append(ans)
+        ranked_evidence[q["id"]] = ranked
+        diagnostics.append(diag)
 
-        # Compositional clause & color verification on candidate frame's views
-        clauses = extract_visual_clauses(q["text"])
-        cand_views = embeddings[best_idx]  # [V, D]
-        clause_scores: List[float] = []
-        color_deltas: List[float] = []
-
-        if clauses:
-            c_feats = _encode_prompts([f"a photo of {c}" for c in clauses])
-            c_sims = (c_feats @ cand_views.t()).max(dim=-1).values.tolist()
-            clause_scores = [float(s) for s in c_sims]
-
-            for clause, c_score in zip(clauses, clause_scores):
-                alts = build_color_alternatives(clause)
-                if alts:
-                    alt_feats = _encode_prompts([f"a photo of {alt_c}" for _, alt_c in alts])
-                    best_alt = float((alt_feats @ cand_views.t()).max().item())
-                    color_deltas.append(c_score - best_alt)
-
-        rejected, reason = (
-            evaluate_rejection(
-                best_score=best_score,
-                clause_scores=clause_scores,
-                color_deltas=color_deltas,
-                min_score=eff_min_score,
-                min_clause_score=eff_min_clause,
-                min_color_delta=eff_min_color,
-            )
-            if reject
-            else (False, "rejection_disabled")
-        )
-
-        if rejected:
-            answers.append({"id": q["id"], "status": "NOT_FOUND"})
-        else:
-            answers.append(
-                {
-                    "id": q["id"],
-                    "status": "FOUND",
-                    "video_id": best_frame["video_id"],
-                    "time_s": best_frame["time_s"],
-                    "score": round(best_score, 4),
-                }
-            )
-
-        diagnostics.append(
-            {
-                "id": q["id"],
-                "candidate_video_id": best_frame["video_id"],
-                "candidate_time_s": best_frame["time_s"],
-                "best_score": round(best_score, 4),
-                "clauses": clauses,
-                "clause_scores": [round(s, 4) for s in clause_scores],
-                "min_clause_score": round(min(clause_scores), 4) if clause_scores else None,
-                "min_color_delta": round(min(color_deltas), 4) if color_deltas else None,
-                "status": "NOT_FOUND" if rejected else "FOUND",
-                "reason": reason,
-            }
-        )
-        ranked_evidence[q["id"]] = [
-            {
-                "rank": r + 1,
-                "video_id": frames[idx]["video_id"],
-                "time_s": frames[idx]["time_s"],
-                "score": round(float(frame_scores[idx]), 4),
-                "frame_path": frames[idx]["frame_path"],
-            }
-            for r, idx in enumerate(ranked_idx[:top_k])
-        ]
-
-    query_elapsed_ms = (time.perf_counter() - t_query_start) * 1000.0
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(answers, indent=2), encoding="utf-8")
 
@@ -577,14 +836,19 @@ def search_index(
         build_contact_sheet(answers, frame_lookup, contact_sheet_path)
 
     found_count = sum(1 for a in answers if a["status"] == "FOUND")
+    q_stats = compute_latency_stats(per_query_ms)
     return {
         "queries_count": len(queries),
         "found_count": found_count,
         "rejected_count": len(queries) - found_count,
-        "warm_query_total_ms": round(query_elapsed_ms, 2),
-        "warm_query_ms_per_query": round(query_elapsed_ms / max(len(queries), 1), 2),
+        "cold_start_ms": round(cold_first_query_ms, 2),
+        "query_median_ms": q_stats["median_ms"],
+        "query_p95_ms": q_stats["p95_ms"],
+        "total_search_ms": round(sum(per_query_ms), 2),
         "mode": mode,
+        "search_mode": search_mode,
         "model_name": model_name,
+        "device": str(device),
         "reject_enabled": reject,
         "thresholds": {
             "min_score": eff_min_score,
@@ -855,4 +1119,214 @@ def compare_checkpoint3_answers(
     out_md_path.parent.mkdir(parents=True, exist_ok=True)
     out_md_path.write_text(text, encoding="utf-8")
     return text
+
+
+def benchmark_search(
+    index_dir: Path,
+    queries_path: Path,
+    out_json_path: Path,
+    out_md_path: Optional[Path] = None,
+    warmup_passes: int = 1,
+    measured_passes: int = 3,
+    global_weight: float = 0.35,
+    reject: bool = True,
+    device_str: str = "auto",
+    download_root: str = "~/.cache/clip",
+) -> Dict[str, Any]:
+    """
+    Benchmarks repeated search for baseline ('sequential') vs improved ('batched')
+    using the exact same index, device, query list, and resolution policy:
+    - Cold start: index load + model load + tokenizer load + 1st query execution
+    - Warm latency: `warmup_passes` full pass followed by `measured_passes` passes
+      timing each individual query (including text feature extraction + verification)
+    - GPU synchronization before every timer read if CUDA is used
+    """
+    import torch
+
+    from clip import load_pretrained_clip, load_pretrained_text_encoder
+
+    if measured_passes < 3:
+        raise ValueError("Checkpoint 4 requires measured_passes >= 3")
+
+    index_pt = index_dir / "index.pt"
+    meta_json = index_dir / "metadata.json"
+    if not index_pt.exists():
+        raise FileNotFoundError(f"Index not found: {index_pt}")
+
+    idx_meta = (
+        json.loads(meta_json.read_text(encoding="utf-8"))
+        if meta_json.exists()
+        else {}
+    )
+    cfg_path = index_dir / "rejection_config.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.exists() else {}
+    eff_min_score = float(cfg.get("min_score", 0.23))
+    eff_min_clause = float(cfg.get("min_clause_score", 0.21))
+    eff_min_color = float(cfg.get("min_color_delta", -0.015))
+
+    queries = json.loads(queries_path.read_text(encoding="utf-8"))
+    device = _resolve_device(device_str)
+
+    mode_results: Dict[str, Any] = {}
+    mode_answers: Dict[str, List[Dict[str, Any]]] = {}
+
+    for s_mode in ("sequential", "batched"):
+        _sync_if_cuda(device)
+        t_cold = time.perf_counter()
+        payload = torch.load(index_pt, map_location="cpu")
+        model_name = payload["model_name"]
+        index_mode = payload["mode"]
+        embeddings = payload["embeddings"]
+        frames = payload["frames"]
+
+        if s_mode == "batched":
+            model, weight_path = load_pretrained_text_encoder(
+                model_name=model_name, download_root=download_root, device=device
+            )
+        else:
+            model, weight_path = load_pretrained_clip(
+                model_name=model_name, download_root=download_root, device=device
+            )
+        tokenizer = _load_tokenizer()
+
+        # First query finishes cold start
+        _execute_single_query(
+            q=queries[0],
+            model=model,
+            tokenizer=tokenizer,
+            embeddings=embeddings,
+            frames=frames,
+            mode=index_mode,
+            device=device,
+            global_weight=global_weight,
+            reject=reject,
+            eff_min_score=eff_min_score,
+            eff_min_clause=eff_min_clause,
+            eff_min_color=eff_min_color,
+            search_mode=s_mode,
+            top_k=5,
+        )
+        _sync_if_cuda(device)
+        cold_start_ms = (time.perf_counter() - t_cold) * 1000.0
+
+        # Warm-up pass(es) across full query list
+        for _ in range(warmup_passes):
+            for q in queries:
+                _execute_single_query(
+                    q=q,
+                    model=model,
+                    tokenizer=tokenizer,
+                    embeddings=embeddings,
+                    frames=frames,
+                    mode=index_mode,
+                    device=device,
+                    global_weight=global_weight,
+                    reject=reject,
+                    eff_min_score=eff_min_score,
+                    eff_min_clause=eff_min_clause,
+                    eff_min_color=eff_min_color,
+                    search_mode=s_mode,
+                    top_k=5,
+                )
+        _sync_if_cuda(device)
+
+        # Timed individual-query passes (no query feature or result caching)
+        warm_latencies_ms: List[float] = []
+        final_answers: List[Dict[str, Any]] = []
+        for p_idx in range(measured_passes):
+            pass_answers: List[Dict[str, Any]] = []
+            for q in queries:
+                _sync_if_cuda(device)
+                t0 = time.perf_counter()
+                ans, _, _ = _execute_single_query(
+                    q=q,
+                    model=model,
+                    tokenizer=tokenizer,
+                    embeddings=embeddings,
+                    frames=frames,
+                    mode=index_mode,
+                    device=device,
+                    global_weight=global_weight,
+                    reject=reject,
+                    eff_min_score=eff_min_score,
+                    eff_min_clause=eff_min_clause,
+                    eff_min_color=eff_min_color,
+                    search_mode=s_mode,
+                    top_k=5,
+                )
+                _sync_if_cuda(device)
+                warm_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+                pass_answers.append(ans)
+            if p_idx == measured_passes - 1:
+                final_answers = pass_answers
+
+        stats = compute_latency_stats(warm_latencies_ms)
+        mode_answers[s_mode] = final_answers
+        mode_results[s_mode] = {
+            "weight_artifact": weight_path.name,
+            "cold_start_ms": round(cold_start_ms, 2),
+            "warmup_passes": warmup_passes,
+            "measured_passes": measured_passes,
+            "timed_queries_total": len(warm_latencies_ms),
+            "warm_median_ms": stats["median_ms"],
+            "warm_p95_ms": stats["p95_ms"],
+            "warm_mean_ms": stats["mean_ms"],
+            "warm_min_ms": stats["min_ms"],
+            "warm_max_ms": stats["max_ms"],
+        }
+
+    seq_ans = {a["id"]: a for a in mode_answers["sequential"]}
+    bat_ans = {a["id"]: a for a in mode_answers["batched"]}
+    exact_matches = sum(1 for qid in seq_ans if seq_ans[qid] == bat_ans[qid])
+
+    report = {
+        "index_summary": {
+            "frames_indexed": idx_meta.get("frames_processed", len(frames)),
+            "views_per_frame": idx_meta.get("views_per_frame"),
+            "indexing_time_s": idx_meta.get("indexing_time_s"),
+            "index_size_bytes": index_pt.stat().st_size,
+            "index_size_mb": round(index_pt.stat().st_size / (1024 * 1024), 3),
+            "device": str(device),
+        },
+        "caching_disclosure": (
+            "Pre-computed frame embeddings, model weights, and BPE tokenizer stay resident in memory "
+            "across warm passes; text feature extraction, temporal scoring, and verification run fresh "
+            "on every individual query with no query-embedding or answer cache."
+        ),
+        "modes": mode_results,
+        "quality_parity": {
+            "queries_compared": len(queries),
+            "exact_answer_matches": exact_matches,
+            "agreement_pct": round(100.0 * exact_matches / max(len(queries), 1), 2),
+        },
+    }
+
+    out_json_path.parent.mkdir(parents=True, exist_ok=True)
+    out_json_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+    if out_md_path is not None:
+        s = mode_results["sequential"]
+        b = mode_results["batched"]
+        idx_s = report["index_summary"]
+        md_lines = [
+            "# Checkpoint 4 Repeated-Search Benchmark",
+            "",
+            f"- Indexed frames: {idx_s['frames_indexed']} (views/frame: {idx_s['views_per_frame']})",
+            f"- Index build time: {idx_s['indexing_time_s']} s",
+            f"- Index on-disk size: {idx_s['index_size_mb']} MB ({idx_s['index_size_bytes']} bytes)",
+            f"- Device: {idx_s['device']} | Warm-up passes: {warmup_passes} | Measured passes: {measured_passes}",
+            "",
+            "| Search Mode | Weight Artifact | Cold Start (ms) | Warm Median (ms) | Warm P95 (ms) |",
+            "|---|---|---|---|---|",
+            f"| Baseline (`sequential`) | {s['weight_artifact']} | {s['cold_start_ms']} | {s['warm_median_ms']} | {s['warm_p95_ms']} |",
+            f"| Improved (`batched`) | {b['weight_artifact']} | {b['cold_start_ms']} | {b['warm_median_ms']} | {b['warm_p95_ms']} |",
+            "",
+            f"- Quality parity (`sequential` vs `batched`): {exact_matches}/{len(queries)} exact matches ({report['quality_parity']['agreement_pct']}%)",
+            f"- Caching disclosure: {report['caching_disclosure']}",
+        ]
+        out_md_path.parent.mkdir(parents=True, exist_ok=True)
+        out_md_path.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+
+    return report
+
 

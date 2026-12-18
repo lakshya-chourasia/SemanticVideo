@@ -1,5 +1,5 @@
 """
-CLI entrypoint preserving the Checkpoint 1 / 2 / 3 interface:
+CLI entrypoint preserving the Checkpoint 1 / 2 / 3 / 4 interface:
     python main.py index --videos videos --out index
     python main.py search --index index --queries queries.json --out answers.json
 """
@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 
 from video_search import (
+    benchmark_search,
     calibrate_rejection,
     compare_checkpoint3_answers,
     compare_evidence_rankings,
@@ -51,6 +52,13 @@ def main() -> None:
         help="Weight on full-frame global score vs. max spatial tile score",
     )
     p_search.add_argument(
+        "--search-mode",
+        type=str,
+        choices=("batched", "sequential"),
+        default="batched",
+        help="batched=text-only weights + single prompt batch/query, sequential=full CLIP per-clause passes",
+    )
+    p_search.add_argument(
         "--no-reject",
         action="store_true",
         help="Disable Checkpoint 3 NOT_FOUND rejection (reproduces Checkpoint 2 FOUND-always mode)",
@@ -72,6 +80,16 @@ def main() -> None:
     p_search.add_argument(
         "--diagnostics-out", type=Path, default=None, help="Optional clause/color diagnostics JSON"
     )
+
+    p_bench = subparsers.add_parser("benchmark", help="Benchmark sequential vs batched repeated search")
+    p_bench.add_argument("--index", type=Path, required=True, help="Existing index directory")
+    p_bench.add_argument("--queries", type=Path, required=True, help="Path to queries JSON")
+    p_bench.add_argument("--out-json", type=Path, required=True, help="Output JSON metrics path")
+    p_bench.add_argument("--out-md", type=Path, default=None, help="Optional Markdown summary path")
+    p_bench.add_argument("--warmup-passes", type=int, default=1)
+    p_bench.add_argument("--measured-passes", type=int, default=3)
+    p_bench.add_argument("--device", type=str, default="auto")
+    p_bench.add_argument("--cache-dir", type=str, default="~/.cache/clip")
 
     p_cal = subparsers.add_parser("calibrate", help="Calibrate rejection thresholds on labeled subset")
     p_cal.add_argument("--diagnostics", type=Path, required=True, help="Diagnostics JSON from search")
@@ -118,6 +136,7 @@ def main() -> None:
             min_clause_score=args.min_clause_score,
             min_color_delta=args.min_color_delta,
             rejection_config_path=args.rejection_config,
+            search_mode=args.search_mode,
             device_str=args.device,
             download_root=args.cache_dir,
             contact_sheet_path=args.contact_sheet,
@@ -125,6 +144,18 @@ def main() -> None:
             diagnostics_out_path=args.diagnostics_out,
         )
         print(json.dumps(stats, indent=2))
+    elif args.command == "benchmark":
+        report = benchmark_search(
+            index_dir=args.index,
+            queries_path=args.queries,
+            out_json_path=args.out_json,
+            out_md_path=args.out_md,
+            warmup_passes=args.warmup_passes,
+            measured_passes=args.measured_passes,
+            device_str=args.device,
+            download_root=args.cache_dir,
+        )
+        print(json.dumps(report, indent=2))
     elif args.command == "calibrate":
         summary = calibrate_rejection(
             diagnostics_path=args.diagnostics,
