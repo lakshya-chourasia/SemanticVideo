@@ -1,5 +1,6 @@
 .DS_Store
 *.log
+*.mp4
 __pycache__/
 *.py[cod]
 *$py.class
@@ -9,3 +10,8 @@ venv/
 *.pth
 *.ckpt
 .pytest_cache/
+index/
+index_*/
+checkpoints/
+clip/*.txt.gz
+

@@ -1,31 +1,65 @@
-# CLIP (Contrastive Language-Image Pre-training)
+# CLIP & Semantic Video Moment Retrieval
 
-Complete PyTorch implementation of **Learning Transferable Visual Models From Natural Language Supervision** (Radford et al., ICML 2021), matching the architecture, ablation baselines, contrastive training objective, dataset balancing, zero-shot transfer, linear probes, and audit methods described in `docs/radford21a_2a495296.pdf`.
+PyTorch implementation of **Learning Transferable Visual Models From Natural Language Supervision** (Radford et al., ICML 2021, `docs/radford21a_2a495296.pdf`) together with the natural-language video moment search pipeline (`main.py`, `video_search.py`) for Checkpoint 1 and Checkpoint 2 (`docs/START_HERE.md`, `docs/CHECKPOINT2.md`).
 
-## Repository Structure
+## Setup
 
-- `clip/model.py` — Dual-encoder `CLIP` architecture (`ModifiedResNet` with ResNet-D stem, antialiased blur pooling, and QKV `AttentionPool2d`; `VisionTransformer` with pre-transformer `LayerNorm`; 12-layer causal `Transformer` text encoder with `[EOS]` projection; Section 2.3 weight initialization; learned log-temperature `logit_scale`; and all 9 model configurations `RN50`–`RN50x64` & `ViT-B/32`–`ViT-L/14@336px`).
-- `clip/loss.py` — Figure 3 `SymmetricContrastiveLoss` (`(CE(logits, labels, dim=0) + CE(logits, labels, dim=1)) / 2`).
-- `clip/baselines.py` — Section 2.2 ablation baselines (`BoWPredictionBaseline` and `CaptionLanguageModelBaseline`) plus `PAPER_REFERENCE_METRICS`.
-- `clip/tokenizer.py` — Lower-cased BPE tokenizer bracketing text with `[SOS]` and `[EOS]` at `context_length=77`, including `load_bpe_merges`, `download_bpe_vocab`, and `train_bpe_merges` for learning BPE vocabularies directly from a corpus.
-- `clip/dataset.py` — `ImageTextManifestDataset` (JSONL/CSV image–caption loader), Section 2.1 `balance_query_pairs` (`max_per_query=20000`), and Section 2.2 `RandomResizedCrop` training transforms.
-- `clip/prompts.py` — Zero-shot prompt templates (`STANDARD_PROMPT`, `ENSEMBLE_TEMPLATES`, `DOMAIN_TEMPLATES`) and the `DATASET_SUITE_27` benchmark list.
-- `clip/zero_shot.py` — Zero-shot classifier synthesis (`build_zeroshot_classifier`) and inference (`predict_zeroshot`) supporting single or multi-template prompt ensembling.
-- `clip/hub.py` — Checkpoint serialization (`save_checkpoint`, `load_checkpoint`) and pretrained weight hub (`available_models`, `download_pretrained_weights`).
-- `data/sample_manifest.jsonl` — Ready-to-run sample `(image, caption, query)` manifest with RGB PNGs in `data/images/`.
-- `train.py` — From-scratch pre-training loop with `AdamW`, cosine LR decay, checkpointing, and `--manifest` / `--smoke-test` modes.
-- `eval_suite.py` — Zero-shot top-1/top-5 evaluation, few-shot & full-shot L-BFGS linear probes (`fit_linear_probe`), distribution-shift robustness metrics, perceptual-hash data overlap auditing (`audit_data_overlap`), and class-design bias auditing (`audit_class_design_bias`).
-- `tests/test_clip.py` — Unit tests covering every module.
-
-## Quick Start
+Install Python dependencies in a Python 3.10+ environment (with `ffmpeg` and `ffprobe` on `PATH`):
 
 ```bash
 pip install -r clip/requirements.txt
+```
 
-# Run training on the bundled sample manifest (or point --manifest to your own JSONL/CSV)
-python train.py --model ViT-B/32 --manifest data/sample_manifest.jsonl --epochs 2 --batch-size 4 --save-checkpoint checkpoints/clip.pt
+(Also listed in `pyproject.toml`.) Original `.mp4` clips are excluded from Git via `.gitignore`; keep `videos/CREDIT_V1_V2.txt` and `videos/CREDIT_V3_V4.txt` alongside the local clips (MEVA dataset, CC-BY 4.0).
 
-# Run evaluation self-check and unit tests
-python eval_suite.py --model ViT-B/32
-python -m unittest discover -s tests
+## Video Retrieval CLI (Checkpoint 1 & Checkpoint 2)
+
+Both checkpoints use the same CLI interface from the repository root:
+
+```bash
+python main.py index --videos videos --out index
+python main.py search --index index --queries queries.json --out answers.json
+```
+
+### Reproducing Frozen Baseline vs. Improved Pipeline
+
+```bash
+# One-command Checkpoint 2 end-to-end run (runs baseline, tiled, contact sheets, and comparison.md)
+python run_checkpoint2.py
+
+# Or run each step manually:
+# 1. Frozen Checkpoint 1 baseline (ViT-B/32, 1 fps, CenterCrop(224))
+python main.py index --videos videos --out index_baseline --mode baseline
+python main.py search --index index_baseline --queries queries.json --out answers_baseline.json \
+  --ranked-out ranked_baseline.json --contact-sheet contact_sheet_baseline.png
+
+# 2. Checkpoint 2 improvement (1 letterboxed global view + 2x3 overlapping tiles = 7 views/frame)
+python main.py index --videos videos --out index_tiled --mode tiled
+python main.py search --index index_tiled --queries queries.json --out answers.json \
+  --ranked-out ranked_tiled.json --contact-sheet contact_sheet.png
+
+# 3. Compare exact same ranked evidence frames before vs. after + time/memory cost
+python main.py compare --baseline-ranked ranked_baseline.json --improved-ranked ranked_tiled.json \
+  --baseline-meta index_baseline/metadata.json --improved-meta index_tiled/metadata.json \
+  --out comparison.md
+```
+
+- **Sampling strategy:** Uniform `1.0` fps (`ffmpeg -vf fps=1.0`, `60` frames per 1-minute clip) with `time_s = frame_index / fps` relative to the MP4 start.
+- **Ranking score meaning:** Cosine similarity in `[-1.0, 1.0]` between L2-normalized CLIP text embeddings (`"a photo of <query>"`) and image embeddings (`dot(img, txt)` in `baseline`; `0.35 * global_sim + 0.65 * max_tile_sim` in `tiled`).
+- **Model & weights:** Official CLIP `ViT-B/32` (`ViT-B-32.pt` downloaded via `clip/hub.py`) and 49,152-merge BPE vocabulary (`clip/bpe_simple_vocab_16e6.txt.gz`). Indexing metadata (`device`, `frames_processed`, `index_size_bytes`, `indexing_time_s`) is saved to `<index>/metadata.json` and search prints warm query latency.
+
+## Repository Structure
+
+- `main.py` / `video_search.py` — Video indexing, search, contact-sheet rendering, and before/after ranking comparison CLI.
+- `clip/` — `CLIP` models (`model.py`), symmetric contrastive loss (`loss.py`), BPE tokenizer (`tokenizer.py`), dataset/transforms (`dataset.py`), prompts (`prompts.py`), zero-shot (`zero_shot.py`), ablation baselines (`baselines.py`), and checkpoint hub (`hub.py`).
+- `train.py` / `eval_suite.py` — From-scratch pre-training and evaluation/audit utilities.
+- `queries_checkpoint1.json`, `queries_checkpoint2.json`, `queries.json` — Query sets (`Q01`–`Q05`, `Q06`–`Q13`, and combined `Q01`–`Q13`).
+- `tests/test_video_search.py` / `tests/test_clip.py` — Automated tests for spatial tiling failure mode, video sampling, and CLIP modules.
+- `AGENT_LOG.md` / `CHANGELOG.md` — Experiment checks, root-cause notes, and change history.
+
+## Verification
+
+```bash
+python3 -m unittest -v tests.test_video_search
+python3 -m unittest discover -s tests   # requires dependencies in clip/requirements.txt
 ```

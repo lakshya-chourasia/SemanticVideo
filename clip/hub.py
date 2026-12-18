@@ -61,3 +61,33 @@ def download_pretrained_weights(
     if not target.exists():
         urllib.request.urlretrieve(url, target)
     return target
+
+
+def load_pretrained_clip(
+    model_name: str = "ViT-B/32",
+    download_root: str = "~/.cache/clip",
+    device: torch.device = torch.device("cpu"),
+) -> Tuple[CLIP, Path]:
+    """
+    Downloads (if needed) and loads an official pre-trained CLIP checkpoint
+    into `build_clip(model_name)` in float32 precision.
+    """
+    ckpt_path = download_pretrained_weights(model_name, download_root=download_root)
+    try:
+        jit_model = torch.jit.load(str(ckpt_path), map_location="cpu")
+        raw_state = jit_model.state_dict()
+    except RuntimeError:
+        payload = torch.load(str(ckpt_path), map_location="cpu")
+        raw_state = payload.get("model_state_dict", payload)
+
+    model = build_clip(model_name)
+    target_state = model.state_dict()
+    filtered_state = {
+        k: v.float() if v.is_floating_point() else v
+        for k, v in raw_state.items()
+        if k in target_state
+    }
+    model.load_state_dict(filtered_state, strict=True)
+    model = model.to(device).eval()
+    return model, ckpt_path
+

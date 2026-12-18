@@ -13,6 +13,7 @@ from .hub import (
     available_models,
     download_pretrained_weights,
     load_checkpoint,
+    load_pretrained_clip,
     save_checkpoint,
 )
 from .loss import SymmetricContrastiveLoss
@@ -58,5 +59,6 @@ __all__ = [
     "available_models",
     "save_checkpoint",
     "load_checkpoint",
+    "load_pretrained_clip",
     "download_pretrained_weights",
 ]
